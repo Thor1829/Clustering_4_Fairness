@@ -1,6 +1,10 @@
 import json
 import pytest
-from c4fairness.filereader import read_json_file, validate_config, TOP_LEVEL_KEYS
+from c4fairness.filereader import (
+    read_json_file, validate_config,
+    TOP_LEVEL_KEYS, REQUIRED_KEYS, OPTIONAL_KEYS,
+    DEFAULT_EXPERIMENTS, DEFAULT_EXPERIMENTS_WITHOUT_REGULAR,
+)
 
 
 # ----------------- Helpers and fixtures
@@ -22,6 +26,12 @@ def config():
     }
 
 
+@pytest.fixture
+def minimal_config():
+    """The smallest valid configuration: only the required key and one prediction route."""
+    return {"sensitive_features": ["sex"], "error_column": ["error"]}
+
+
 def write_json(tmp_path, data, name="config.json"):
     path = tmp_path / name
     path.write_text(json.dumps(data), encoding="utf-8")
@@ -37,6 +47,10 @@ def write_text(tmp_path, text, name="config.json"):
 def has_error(errors, fragment):
     """True if any error message contains the given text."""
     return any(fragment in e for e in errors)
+
+
+def experiment_names(config):
+    return [e["name"] for e in config["experiments"]]
 
 
 # ----------------- No problems
@@ -101,19 +115,18 @@ def test_root_must_be_object(tmp_path, text):
         read_json_file(write_text(tmp_path, text))
 
 
-# ----------------- Missing keys
+# ----------------- Missing and unknown keys
 
-@pytest.mark.parametrize("key", TOP_LEVEL_KEYS)
-def test_missing_top_level_key(config, key):
+@pytest.mark.parametrize("key", REQUIRED_KEYS)
+def test_missing_required_key(config, key):
     del config[key]
-    errors = validate_config(config)
-    assert has_error(errors, f"Missing required key '{key}'")
+    assert has_error(validate_config(config), f"Missing required keys: ['{key}']")
 
 
 def test_missing_experiment_key(config):
     del config["experiments"][0]["name"]
     errors = validate_config(config)
-    assert has_error(errors, "experiments[0]: Missing required key 'name'")
+    assert has_error(errors, "experiments[0]: Missing required keys: ['name']")
 
 
 def test_unknown_top_level_key(config):
@@ -121,18 +134,157 @@ def test_unknown_top_level_key(config):
     assert has_error(validate_config(config), "Unknown key 'extra'")
 
 
-# ----------------- Duplicate keys
-
-def test_duplicate_top_level_key_raises(tmp_path):
-    path = write_text(tmp_path, '{"y": ["a"], "y": ["b"]}')
-    with pytest.raises(ValueError, match="Duplicate key"):
-        read_json_file(path)
+def test_unknown_experiment_key(config):
+    config["experiments"][0]["extra"] = "x"
+    assert has_error(validate_config(config), "experiments[0]: Unknown key 'extra'")
 
 
-def test_duplicate_key_inside_experiment_raises(tmp_path):
-    text = '{"experiments": [{"name": "a", "name": "b"}]}'
-    with pytest.raises(ValueError, match="Duplicate key"):
-        read_json_file(write_text(tmp_path, text))
+def test_each_unknown_key_is_reported_once(config):
+    config["extra_one"] = ["x"]
+    config["extra_two"] = ["y"]
+    errors = validate_config(config)
+    assert len([e for e in errors if "Unknown key" in e]) == 2
+
+
+# ----------------- Optional keys
+
+@pytest.mark.parametrize("key", [k for k in OPTIONAL_KEYS if k != "regular_features"])
+def test_missing_optional_key_is_allowed(config, key):
+    del config[key]
+    assert validate_config(config) == []
+
+
+def test_missing_experiments_key_is_allowed(config):
+    del config["experiments"]
+    assert validate_config(config) == []
+
+
+def test_minimal_config_is_valid(minimal_config):
+    assert validate_config(minimal_config) == []
+
+
+def test_minimal_config_gets_default_experiments_without_regular(minimal_config):
+    validate_config(minimal_config)
+    assert experiment_names(minimal_config) == ["+SEN +ERR", "+SEN"]
+
+
+def test_missing_optional_keys_are_not_added_to_result(tmp_path, minimal_config):
+    result = read_json_file(write_json(tmp_path, minimal_config))
+    assert set(result) == {"sensitive_features", "error_column", "experiments"}
+
+
+def test_removing_unassigned_categoricals_does_not_add_the_key(config):
+    del config["categorical_features"]
+    validate_config(config)
+    assert "categorical_features" not in config
+
+
+# ----------------- Prediction keys (y / y_hat / error_column)
+
+def test_only_error_column_is_valid(config):
+    del config["y"], config["y_hat"]
+    assert validate_config(config) == []
+
+
+def test_only_y_and_y_hat_is_valid(config):
+    del config["error_column"]
+    assert validate_config(config) == []
+
+
+def test_error_column_and_y_y_hat_together_is_valid(config):
+    assert "error_column" in config and "y" in config and "y_hat" in config
+    assert validate_config(config) == []
+
+
+def test_no_prediction_keys_is_invalid(config):
+    del config["error_column"], config["y"], config["y_hat"]
+    errors = validate_config(config)
+    assert has_error(errors, "At least one of 'error_column' or both 'y' and 'y_hat'")
+
+
+@pytest.mark.parametrize("with_error_column", [True, False])
+@pytest.mark.parametrize("missing", ["y", "y_hat"])
+def test_y_and_y_hat_must_come_as_a_pair(config, missing, with_error_column):
+    del config[missing]
+    if not with_error_column:
+        del config["error_column"]
+    assert has_error(validate_config(config), "'y' and 'y_hat' must be defined together")
+
+
+# ----------------- Regular features and default experiments
+
+def test_default_experiments_with_regular_features(config):
+    del config["experiments"]
+    assert validate_config(config) == []
+    assert experiment_names(config) == [e["name"] for e in DEFAULT_EXPERIMENTS]
+
+
+def test_default_experiments_without_regular_features(config):
+    del config["experiments"], config["regular_features"]
+    assert validate_config(config) == []
+    assert experiment_names(config) == ["+SEN +ERR", "+SEN"]
+
+
+def test_empty_regular_features_counts_as_missing(config):
+    del config["experiments"]
+    config["regular_features"] = []
+    assert validate_config(config) == []
+    assert experiment_names(config) == ["+SEN +ERR", "+SEN"]
+
+
+@pytest.mark.parametrize("with_regular, constant", [
+    (True, DEFAULT_EXPERIMENTS),
+    (False, DEFAULT_EXPERIMENTS_WITHOUT_REGULAR),
+])
+def test_default_experiments_are_copies(config, with_regular, constant):
+    del config["experiments"]
+    if not with_regular:
+        del config["regular_features"]
+    validate_config(config)
+    assert config["experiments"] == constant
+    assert config["experiments"] is not constant
+    config["experiments"][0]["name"] = "changed"
+    assert constant[0]["name"] != "changed"
+
+
+def test_experiments_requiring_regular_features_are_removed(config, capsys):
+    del config["regular_features"]
+    config["experiments"] = [
+        {"name": "REG", "feature_set": ["regular_features"]},
+        {"name": "SEN", "feature_set": ["sensitive_features"]},
+    ]
+    assert validate_config(config) == []
+    assert experiment_names(config) == ["SEN"]
+    assert "REG" in capsys.readouterr().out
+
+
+def test_nothing_is_removed_or_printed_when_no_experiment_needs_regular(config, capsys):
+    del config["regular_features"]
+    config["experiments"] = [{"name": "SEN", "feature_set": ["sensitive_features"]}]
+    assert validate_config(config) == []
+    assert experiment_names(config) == ["SEN"]
+    assert "Removed experiments" not in capsys.readouterr().out
+
+
+def test_all_experiments_require_regular_features(config):
+    del config["regular_features"]       # the fixture's only experiment uses regular_features
+    errors = validate_config(config)
+    assert has_error(errors, "Every experiment requires 'regular_features'")
+
+
+@pytest.mark.parametrize("bad_experiments, expected", [
+    (["not a dict"], "experiments[0] must be a dictionary"),
+    ([{"name": "a"}], "Missing required keys: ['feature_set']"),
+    ([{"feature_set": ["sensitive_features"]}], "Missing required keys: ['name']"),
+    ([{"name": "a", "feature_set": "regular_features"}], "'feature_set' must be a list of strings"),
+    ("text", "'experiments' must be a non-empty list"),
+    (None, "'experiments' must be a non-empty list"),
+])
+def test_malformed_experiments_do_not_crash_without_regular_features(config, bad_experiments, expected):
+    del config["regular_features"]
+    config["experiments"] = bad_experiments
+    errors = validate_config(config)       # must report errors, not raise
+    assert has_error(errors, expected)
 
 
 # ----------------- Invalid value type
@@ -164,6 +316,19 @@ def test_feature_set_must_be_list(config):
     assert has_error(validate_config(config), "'feature_set' must be a list of strings")
 
 
+@pytest.mark.parametrize("bad_value", [None, 0, {}])
+def test_non_list_feature_set_is_not_reported_as_empty(config, bad_value):
+    config["experiments"][0]["feature_set"] = bad_value
+    errors = validate_config(config)
+    assert has_error(errors, "'feature_set' must be a list of strings")
+    assert not has_error(errors, "is empty")
+
+
+def test_empty_feature_set_is_invalid(config):
+    config["experiments"][0]["feature_set"] = []
+    assert has_error(validate_config(config), "'feature_set' is empty")
+
+
 # ----------------- Invalid items in the value array
 
 @pytest.mark.parametrize("bad_list", [["priors_count", 5], [None], [["nested"]]])
@@ -188,7 +353,13 @@ def test_misspelled_top_level_key_gets_suggestion(config):
     config["sensitive_feature"] = config.pop("sensitive_features")
     errors = validate_config(config)
     assert has_error(errors, "Unknown key 'sensitive_feature'. Did you mean 'sensitive_features'?")
-    assert has_error(errors, "Missing required key 'sensitive_features'")
+    assert has_error(errors, "Missing required keys: ['sensitive_features']")
+
+
+def test_misspelled_optional_key_is_reported_not_silently_ignored(config):
+    config["regular_feature"] = config.pop("regular_features")
+    errors = validate_config(config)
+    assert has_error(errors, "Unknown key 'regular_feature'. Did you mean 'regular_features'?")
 
 
 def test_misspelled_experiment_key_gets_suggestion(config):
@@ -210,20 +381,33 @@ def test_no_suggestion_when_nothing_is_close(config):
     assert not has_error(errors, "Did you mean")
 
 
-# ----------------- Features in both the regular and sensitive list
+# ----------------- Features in more than one feature set
 
 def test_column_in_regular_and_sensitive(config):
     config["regular_features"] = ["priors_count", "age"]
     errors = validate_config(config)
     assert errors == [
         "Columns in both 'regular_features' and 'sensitive_features': ['age']. "
-        "A column can have only one role."
+        "A column can have only one feature set."
     ]
+
+
+def test_column_in_sensitive_and_error_column(config):
+    config["error_column"] = ["age"]
+    errors = validate_config(config)
+    assert has_error(errors, "Columns in both 'sensitive_features' and 'error_column'")
 
 
 def test_error_column_in_regular_features(config):
     config["regular_features"].append("error")
     assert has_error(validate_config(config), "Columns in both 'regular_features' and 'error_column'")
+
+
+def test_overlap_is_found_when_regular_and_error_column_are_disjoint(config):
+    """Regression: overlaps with sensitive_features were missed when both other sets were filled."""
+    config["regular_features"] = ["priors_count", "age"]
+    config["error_column"] = ["error"]
+    assert has_error(validate_config(config), "Columns in both 'regular_features' and 'sensitive_features'")
 
 
 # ----------------- Extra: other consistency checks
@@ -233,9 +417,14 @@ def test_target_used_as_feature(config):
     assert has_error(validate_config(config), "'y' columns also listed as features: ['true_class']")
 
 
-def test_categorical_column_without_role(config):
-    config["categorical_features"].append("marital")
-    assert has_error(validate_config(config), "Categorical columns with no role")
+def test_y_hat_used_as_feature(config):
+    config["regular_features"].append("predicted_class")
+    assert has_error(validate_config(config), "'y_hat' columns also listed as features: ['predicted_class']")
+
+
+def test_y_and_y_hat_share_a_column(config):
+    config["y_hat"] = ["true_class"]
+    assert has_error(validate_config(config), "Columns in both 'y' and 'y_hat': ['true_class']")
 
 
 def test_duplicate_experiment_names(config):
@@ -246,6 +435,20 @@ def test_duplicate_experiment_names(config):
 def test_error_column_in_categorical_is_allowed(config):
     config["categorical_features"].append("error")
     assert validate_config(config) == []
+
+
+# ----------------- Categorical columns without a feature set
+
+def test_categorical_column_without_feature_set_is_removed(config, capsys):
+    config["categorical_features"] += ["marital", "marital"]   # also covers duplicates
+    assert validate_config(config) == []
+    assert config["categorical_features"] == ["sex", "race"]
+    assert "marital" in capsys.readouterr().out
+
+
+def test_nothing_is_printed_when_all_categoricals_have_a_feature_set(config, capsys):
+    assert validate_config(config) == []
+    assert "Categorical columns" not in capsys.readouterr().out
 
 
 # ----------------- Error reporting through read_json_file
@@ -259,4 +462,4 @@ def test_read_json_file_lists_all_problems(tmp_path, config):
     message = str(excinfo.value)
     assert "Problems found in" in message
     assert "'y' must be a list of strings" in message
-    assert "Missing required key 'y_hat'" in message
+    assert "'y' and 'y_hat' must be defined together" in message
