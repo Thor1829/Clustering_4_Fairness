@@ -3,7 +3,10 @@ from itertools import combinations
 import json
 from difflib import get_close_matches
 from pathlib import Path
-
+from collections import Counter
+from collections.abc import Set
+import logging
+logger = logging.getLogger(__name__)
 
 # Constants for expected keys in the JSON configuration
 
@@ -89,16 +92,17 @@ def validate_config(data: dict) -> list[str]:
     list of str
         A list of error messages (if any errors are found).
     """
-    structural_errors = _check_missing_required_keys(data) + _check_unknown_keys(data) + _check_prediction_keys(data) + _check_values(data)
+    data_keys = data.keys()
+    structural_errors = _check_missing_required_keys(data_keys) + _check_unknown_top_level_keys(data_keys) + _check_prediction_keys(data_keys) + _check_values(data)
     experiment_errors = _check_experiments_section(data)
     errors = structural_errors + experiment_errors
     if not structural_errors:               # overlap checks need valid lists
         errors += _check_overlaps(data)
         if not experiment_errors:            # only check if experiments are valid
             errors += _exclude_experiments_without_regular_features(data)
+        _remove_duplicate_values(data)
         _remove_unassigned_categorical_features(data)  # This modifies the data in place to remove unused categorical features
     return errors
-
 
 
 # ----------------- Helper functions for validation and error checking
@@ -131,11 +135,39 @@ def _load_json(path: Path) -> dict:
     try:
         with open(path, "r", encoding="utf-8") as file:
             data = json.load(file, object_pairs_hook=_reject_duplicate_keys)
-    except json.JSONDecodeError as e:
+    except ValueError as e:
         raise ValueError(f"Invalid JSON in {path}: {e}") from e
     if not isinstance(data, dict):
-        raise ValueError("The root of the config must be a JSON object.")
+        raise ValueError(f"The root of the config {path} must be a JSON object.")
     return data
+
+
+# Duplicate key rejection
+
+def _reject_duplicate_keys(pairs: list[tuple]) -> dict:
+    """Reject duplicate keys in a JSON object. Raise ValueError if duplicates are found.
+
+    Parameters
+    ----------
+    pairs : list of tuple
+        A list of (key, value) pairs.
+
+    Returns
+    -------
+    dict
+        A dictionary with unique keys.
+
+    Raises
+    ------
+    ValueError
+        If duplicate keys are found.
+    """
+    keys = [k for k, _ in pairs]
+    duplicates = _find_duplicates(keys)
+    if duplicates:
+        raise ValueError(f"Duplicate key(s) in JSON: {duplicates}")
+    return dict(pairs)
+
 
 # Suggestion and type checking
 
@@ -166,88 +198,113 @@ def _is_str_list(value) -> bool:
     """Check if the value is a list of strings."""
     if not isinstance(value, list):
         return False
-    for array_obj in value:
-        if not isinstance(array_obj, str):
+    for item in value:
+        if not isinstance(item, str):
             return False
     return True
 
 
 # Validation helpers for checking keys and values
 
-def _check_keys(actual: dict, 
-                expected: list[str], 
-                prefix: str = "",
-                search_missing: bool = False,
-                search_unknown: bool = False) -> list[str]:
-    """Check for missing keys in a dictionary.
-    
+def _find_duplicates(items: list[str]) -> list[str]:
+    """Return the sorted duplicate items; an empty list means all items are unique."""
+    counts = Counter(items)
+    return sorted(i for i, n in counts.items() if n > 1)
+
+
+def _check_missing_keys(actual: Set[str],
+                        expected: list[str], 
+                        prefix: str = "") -> list[str]:
+    """Check for missing keys in a set.
+
     Parameters
     ----------
-    actual : dict
-        The dictionary to check.
-    expected : list
+    actual : set of str
+        The set of actual keys.
+    expected : list of str
         The list of expected keys.
     prefix : str, optional
         A prefix to add to each error message.
-    search_missing : bool, optional
-        Whether to check for missing keys (default is False).
-    search_unknown : bool, optional
-        Whether to check for unknown keys (default is False).
-            
+
     Returns
     -------
     list
-        A list of error messages.
+        A list of error messages; an empty list means the keys are valid.
     """
     errors = []
     expected_set = set(expected)
-    actual_set = set(actual.keys())
-    if search_missing:
-        missing_keys = expected_set - actual_set
-        if missing_keys:
-            errors.append(f"{prefix}Missing required keys: {sorted(missing_keys)}.")
-    if search_unknown:
-        if search_unknown:
-            for k in sorted(actual_set - expected_set):
-                errors.append(f"{prefix}Unknown key '{k}'.{_suggest(k, expected)}")
+    missing_keys = expected_set - actual
+    if missing_keys:
+        errors.append(f"{prefix}Missing keys: {sorted(missing_keys)}.")
     return errors
 
 
-def _check_missing_required_keys(data: dict) -> list[str]:
-    """Check for missing required keys in the configuration data. Calls _check_keys.
+def _check_unknown_keys(keys: Set[str], expected: list[str], prefix: str = "") -> list[str]:
+    """Check for unknown keys in the configuration data.
 
     Parameters
     ----------
-    data : dict
-        The configuration data to check.
+    keys : set of str
+        The set of keys to check.
+    expected : list of str
+        The list of expected keys.
+    prefix : str, optional
+        A prefix to add to each error message.
+
     Returns
     -------
     list
         A list of error messages; an empty list means the keys are valid.
     """
-    return _check_keys(data, REQUIRED_KEYS, search_missing=True, search_unknown=False)
+    errors = []
+    expected_set = set(expected)
+    for k in sorted(keys - expected_set):
+        errors.append(f"{prefix}Unknown key '{k}'.{_suggest(k, expected)}")
+    return errors
 
-def _check_unknown_keys(data: dict) -> list[str]:
-    """Check for unknown keys in the configuration data. Calls _check_keys.
+
+def _check_missing_required_keys(keys: Set[str]) -> list[str]:
+    """Check for missing required keys in the configuration data.
 
     Parameters
     ----------
-    data : dict
-        The configuration data to check.
+    keys : set of str
+        The set of keys to check.
     Returns
     -------
     list
         A list of error messages; an empty list means the keys are valid.
     """
-    return _check_keys(data, TOP_LEVEL_KEYS, search_missing=False, search_unknown=True)
+    return _check_missing_keys(keys, REQUIRED_KEYS, prefix="")
+
+
+def _check_unknown_top_level_keys(keys: Set[str]) -> list[str]:
+    """Check for unknown top-level keys in the configuration data."""
+    return _check_unknown_keys(keys, TOP_LEVEL_KEYS, prefix="")
+
 
 def _check_values(data: dict) -> list[str]:
     """Check that the values for the keys (in the configuration) are indeed lists of strings."""
     errors = []
     for k in LIST_KEYS:
-        if k in data and not _is_str_list(data[k]):
-            errors.append(f"'{k}' must be a list of strings, got: {data[k]!r}")
+        if k not in data:
+            continue
+        values = data[k]
+        if not _is_str_list(values): # Will never excute the error if a key isn't present in data!
+            errors.append(f"'{k}' must be a list of strings, got: {values!r}")
     return errors
+
+def _remove_duplicate_values(data: dict) -> None:
+    """Remove duplicate values from the list per key."""
+    for k in LIST_KEYS:
+        values = data.get(k)
+        if not _is_str_list(values):
+            continue
+        duplicates = _find_duplicates(values)
+        if duplicates:
+            logger.warning("Removed duplicate values from %s: %s", k, duplicates)
+            data[k] = list(dict.fromkeys(values))
+
 
 def _exclude_experiments_without_regular_features(data: dict) -> list[str]:
     """Check if 'regular_features' is defined in the config. If not, remove any experiments that require it."""
@@ -260,46 +317,20 @@ def _exclude_experiments_without_regular_features(data: dict) -> list[str]:
     data["experiments"] = kept
     if len(kept) < len(experiments):
         removed = [e["name"] for e in experiments if "regular_features" in e["feature_set"]]
-        print(f"Removed experiments that require 'regular_features' (not defined): {removed}.")
+        logger.warning("Removed experiments that require 'regular_features' (not defined): %s.", removed)
     return []
 
-def _check_prediction_keys(data: dict) -> list[str]:
+
+def _check_prediction_keys(keys: Set[str]) -> list[str]:
     """Check the prediction keys: 'y' and 'y_hat' come as a pair, and at least one of
     'error_column' or the pair must be defined."""
-    has_y = "y" in data
-    has_y_hat = "y_hat" in data
+    has_y = "y" in keys
+    has_y_hat = "y_hat" in keys
     if has_y != has_y_hat:
         return ["'y' and 'y_hat' must be defined together."]
-    if not has_y and "error_column" not in data:
+    if not has_y and "error_column" not in keys:
         return ["At least one of 'error_column' or both 'y' and 'y_hat' must be defined."]
     return []
-
-
-# Duplicate key rejection
-
-def _reject_duplicate_keys(pairs: list[tuple]) -> dict:
-    """Reject duplicate keys in a JSON object. Raise ValueError if duplicates are found.
-
-    Parameters
-    ----------
-    pairs : list of tuple
-        A list of (key, value) pairs.
-
-    Returns
-    -------
-    dict
-        A dictionary with unique keys.
-
-    Raises
-    ------
-    ValueError
-        If duplicate keys are found.
-    """
-    keys = [k for k, _ in pairs]
-    duplicates = sorted({k for k in keys if keys.count(k) > 1})
-    if duplicates:
-        raise ValueError(f"Duplicate key(s) in JSON: {duplicates}")
-    return dict(pairs)
 
 
 # Experiment checks
@@ -308,7 +339,7 @@ def _check_experiments_section(data: dict) -> list[str]:
     """Check the 'experiments' key in the configuration data for structure and content."""
     if "experiments" not in data:
         # Create a list of default experiments if none are provided
-        print("No 'experiments' key found. Using default experiments.")
+        logger.warning("No 'experiments' key found. Using default experiments.")
         data["experiments"] = _create_default_experiments(data)
     experiments = data["experiments"]
     if not isinstance(experiments, list) or not experiments:
@@ -329,14 +360,17 @@ def _check_single_experiment(exp: dict,
                              index: int) -> list[str]:
     """Check an individual experiment dictionary for structure and content."""
     label = f"experiments[{index}]"
-    if not isinstance(exp, dict):
+    if not isinstance(exp, dict): # immediately return when an invalid experiment is detected
         return [f"{label} must be a dictionary object."]
-    return _check_single_experiment_keys(exp, label) + _check_feature_set(exp, label) + _check_experiment_name(exp, label)
+    errors = (_check_single_experiment_keys(exp, label) + _check_feature_set(exp, label) + _check_experiment_name(exp, label))
+    _remove_duplicate_features(exp, label)
+    return errors
+
 
 def _check_experiment_name(exp: dict, label: str) -> list[str]:
     """Check that the 'name' key in an experiment is a non-empty string."""
     if "name" not in exp:
-        return [f"{label}: Missing required key 'name'."]
+        return []
     name = exp["name"]
     if not isinstance(name, str) or not name.strip():
         return [f"{label}: 'name' must be a non-empty string."]
@@ -344,7 +378,7 @@ def _check_experiment_name(exp: dict, label: str) -> list[str]:
 
 def _check_single_experiment_keys(exp: dict, 
                                   label: str) -> list[str]:
-    """Check for unknown or missing keys in an experiment dictionary. Calls _check_keys.
+    """Check for unknown or missing keys in an experiment dictionary.
 
     Parameters
     ----------
@@ -357,7 +391,9 @@ def _check_single_experiment_keys(exp: dict,
     list
         A list of error messages; an empty list means the keys are valid.
     """
-    return _check_keys(exp, EXPERIMENT_KEYS, prefix=f"{label}: ", search_missing=True, search_unknown=True)
+    key_set = exp.keys()
+    prefix = f"{label}: "
+    return _check_missing_keys(key_set, EXPERIMENT_KEYS, prefix) + _check_unknown_keys(key_set, EXPERIMENT_KEYS, prefix)
 
 def _check_feature_set(exp: dict, label: str) -> list[str]:
     """Check that the 'feature_set' in an experiment is a list of allowed feature set names.
@@ -389,20 +425,20 @@ def _check_feature_set(exp: dict, label: str) -> list[str]:
 
 def _check_unique_experiment_names(experiments: list[dict]) -> list[str]:
     """Check for duplicate experiment names in the list of experiments."""
-    names = []
-    for exp in experiments:
-        if isinstance(exp, dict) and isinstance(exp.get("name"), str):
-            names.append(exp["name"])
+    names = [exp["name"] for exp in experiments
+             if isinstance(exp, dict) and isinstance(exp.get("name"), str)]
+    return [f"Duplicate experiment name: '{d}'." for d in _find_duplicates(names)]
 
-    duplicates = set()
-    for name in names:
-        if names.count(name) > 1:
-            duplicates.add(name)
 
-    errors = []
-    for name in sorted(duplicates):
-        errors.append(f"Duplicate experiment name: '{name}'.")
-    return errors
+def _remove_duplicate_features(exp: dict, label: str) -> None:
+    """Remove duplicate features in the feature set of an experiment."""
+    feature_set = exp.get("feature_set")
+    if not _is_str_list(feature_set):
+        return
+    duplicates = _find_duplicates(feature_set)
+    if duplicates:
+        logger.warning("Removed duplicate features from %s: %s", label, duplicates)
+        exp["feature_set"] = list(dict.fromkeys(feature_set))
 
 
 # Overlap and role checks for features and targets
@@ -452,4 +488,4 @@ def _remove_unassigned_categorical_features(data: dict) -> None:
         return
     unassigned_set = set(unassigned)
     data["categorical_features"] = [col for col in cat_features if col not in unassigned_set]
-    print(f"Categorical columns with no feature set removed from configuration: {unassigned}.")
+    logger.warning("Categorical columns with no feature set removed from configuration: %s.", unassigned)

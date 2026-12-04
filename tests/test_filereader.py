@@ -1,9 +1,14 @@
 import json
+import logging
+
 import pytest
+
 from c4fairness.filereader import (
     read_json_file, validate_config,
-    TOP_LEVEL_KEYS, REQUIRED_KEYS, OPTIONAL_KEYS,
+    TOP_LEVEL_KEYS, REQUIRED_KEYS, OPTIONAL_KEYS, EXPERIMENT_KEYS,
     DEFAULT_EXPERIMENTS, DEFAULT_EXPERIMENTS_WITHOUT_REGULAR,
+    _find_duplicates, _is_str_list, _suggest, _reject_duplicate_keys,
+    _check_unique_experiment_names,
 )
 
 
@@ -53,6 +58,53 @@ def experiment_names(config):
     return [e["name"] for e in config["experiments"]]
 
 
+# ----------------- Small helper functions
+
+@pytest.mark.parametrize("items, expected", [
+    ([], []),
+    (["a", "b"], []),
+    (["a", "a"], ["a"]),
+    (["b", "a", "b", "a", "c"], ["a", "b"]),   # sorted, each reported once
+    (["a", "A"], []),                          # exact matching, case-sensitive
+])
+def test_find_duplicates(items, expected):
+    assert _find_duplicates(items) == expected
+
+
+@pytest.mark.parametrize("value, expected", [
+    (["a", "b"], True),
+    ([], True),
+    (["a", 1], False),
+    ("abc", False),
+    (None, False),
+    ({"a": 1}, False),
+])
+def test_is_str_list(value, expected):
+    assert _is_str_list(value) is expected
+
+
+def test_suggest_returns_hint_for_close_match():
+    assert "regular_features" in _suggest("regular_feature", TOP_LEVEL_KEYS)
+
+
+def test_suggest_returns_empty_string_when_nothing_is_close():
+    assert _suggest("zzzzzz", TOP_LEVEL_KEYS) == ""
+
+
+def test_reject_duplicate_keys_returns_dict():
+    assert _reject_duplicate_keys([("a", 1), ("b", 2)]) == {"a": 1, "b": 2}
+
+
+def test_reject_duplicate_keys_raises():
+    with pytest.raises(ValueError, match=r"Duplicate key.*\['a'\]"):
+        _reject_duplicate_keys([("a", 1), ("a", 2)])
+
+
+def test_unique_experiment_names_ignores_invalid_experiments():
+    experiments = ["text", {"name": 5}, {"name": "a"}, {"name": "a"}]
+    assert _check_unique_experiment_names(experiments) == ["Duplicate experiment name: 'a'."]
+
+
 # ----------------- No problems
 
 def test_valid_config_has_no_errors(config):
@@ -96,6 +148,13 @@ def test_empty_file_raises(tmp_path):
         read_json_file(path)
 
 
+def test_non_utf8_file_raises(tmp_path):
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"\xff\xfe\x00\x01")
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        read_json_file(path)
+
+
 # ----------------- Invalid JSON structure
 
 @pytest.mark.parametrize("text", [
@@ -115,18 +174,49 @@ def test_root_must_be_object(tmp_path, text):
         read_json_file(write_text(tmp_path, text))
 
 
+# ----------------- Duplicate keys in the JSON file
+
+def test_duplicate_top_level_key_raises(tmp_path):
+    path = write_text(tmp_path, '{"sensitive_features": ["a"], "sensitive_features": ["b"]}')
+    with pytest.raises(ValueError, match="Duplicate key"):
+        read_json_file(path)
+
+
+def test_duplicate_key_in_nested_object_raises(tmp_path):
+    path = write_text(tmp_path, '{"experiments": [{"name": "a", "name": "b"}]}')
+    with pytest.raises(ValueError, match="Duplicate key"):
+        read_json_file(path)
+
+
+def test_duplicate_key_error_mentions_the_file(tmp_path):
+    path = write_text(tmp_path, '{"a": 1, "a": 2}', name="my_config.json")
+    with pytest.raises(ValueError, match="my_config.json"):
+        read_json_file(path)
+
+
+def test_same_key_in_different_objects_is_allowed(tmp_path, config):
+    config["experiments"].append({"name": "SEN", "feature_set": ["sensitive_features"]})
+    assert read_json_file(write_json(tmp_path, config)) == config
+
+
 # ----------------- Missing and unknown keys
 
 @pytest.mark.parametrize("key", REQUIRED_KEYS)
 def test_missing_required_key(config, key):
     del config[key]
-    assert has_error(validate_config(config), f"Missing required keys: ['{key}']")
+    assert has_error(validate_config(config), f"Missing keys: ['{key}']")
 
 
-def test_missing_experiment_key(config):
-    del config["experiments"][0]["name"]
-    errors = validate_config(config)
-    assert has_error(errors, "experiments[0]: Missing required keys: ['name']")
+@pytest.mark.parametrize("key", EXPERIMENT_KEYS)
+def test_missing_experiment_key(config, key):
+    del config["experiments"][0][key]
+    assert has_error(validate_config(config), f"experiments[0]: Missing keys: ['{key}']")
+
+
+@pytest.mark.parametrize("key", EXPERIMENT_KEYS)
+def test_missing_experiment_key_is_reported_once(config, key):
+    del config["experiments"][0][key]
+    assert len(validate_config(config)) == 1
 
 
 def test_unknown_top_level_key(config):
@@ -247,23 +337,34 @@ def test_default_experiments_are_copies(config, with_regular, constant):
     assert constant[0]["name"] != "changed"
 
 
-def test_experiments_requiring_regular_features_are_removed(config, capsys):
-    del config["regular_features"]
+@pytest.mark.parametrize("regular", ["absent", "empty"])
+def test_experiments_requiring_regular_features_are_removed(config, caplog, regular):
+    if regular == "absent":
+        del config["regular_features"]
+    else:
+        config["regular_features"] = []
     config["experiments"] = [
         {"name": "REG", "feature_set": ["regular_features"]},
         {"name": "SEN", "feature_set": ["sensitive_features"]},
     ]
-    assert validate_config(config) == []
+    with caplog.at_level(logging.WARNING):
+        assert validate_config(config) == []
     assert experiment_names(config) == ["SEN"]
-    assert "REG" in capsys.readouterr().out
+    assert "['REG']" in caplog.text
 
 
-def test_nothing_is_removed_or_printed_when_no_experiment_needs_regular(config, capsys):
+def test_nothing_is_removed_or_logged_when_no_experiment_needs_regular(config, caplog):
     del config["regular_features"]
     config["experiments"] = [{"name": "SEN", "feature_set": ["sensitive_features"]}]
-    assert validate_config(config) == []
+    with caplog.at_level(logging.WARNING):
+        assert validate_config(config) == []
     assert experiment_names(config) == ["SEN"]
-    assert "Removed experiments" not in capsys.readouterr().out
+    assert "Removed experiments" not in caplog.text
+
+
+def test_experiments_are_kept_when_regular_features_are_defined(config):
+    assert validate_config(config) == []
+    assert experiment_names(config) == ["REG + SEN + ERR"]
 
 
 def test_all_experiments_require_regular_features(config):
@@ -274,8 +375,8 @@ def test_all_experiments_require_regular_features(config):
 
 @pytest.mark.parametrize("bad_experiments, expected", [
     (["not a dict"], "experiments[0] must be a dictionary"),
-    ([{"name": "a"}], "Missing required keys: ['feature_set']"),
-    ([{"feature_set": ["sensitive_features"]}], "Missing required keys: ['name']"),
+    ([{"name": "a"}], "Missing keys: ['feature_set']"),
+    ([{"feature_set": ["sensitive_features"]}], "Missing keys: ['name']"),
     ([{"name": "a", "feature_set": "regular_features"}], "'feature_set' must be a list of strings"),
     ("text", "'experiments' must be a non-empty list"),
     (None, "'experiments' must be a non-empty list"),
@@ -329,6 +430,12 @@ def test_empty_feature_set_is_invalid(config):
     assert has_error(validate_config(config), "'feature_set' is empty")
 
 
+@pytest.mark.parametrize("name", ["", "   ", 5, None])
+def test_experiment_name_must_be_non_empty_string(config, name):
+    config["experiments"][0]["name"] = name
+    assert has_error(validate_config(config), "experiments[0]: 'name' must be a non-empty string.")
+
+
 # ----------------- Invalid items in the value array
 
 @pytest.mark.parametrize("bad_list", [["priors_count", 5], [None], [["nested"]]])
@@ -353,7 +460,7 @@ def test_misspelled_top_level_key_gets_suggestion(config):
     config["sensitive_feature"] = config.pop("sensitive_features")
     errors = validate_config(config)
     assert has_error(errors, "Unknown key 'sensitive_feature'. Did you mean 'sensitive_features'?")
-    assert has_error(errors, "Missing required keys: ['sensitive_features']")
+    assert has_error(errors, "Missing keys: ['sensitive_features']")
 
 
 def test_misspelled_optional_key_is_reported_not_silently_ignored(config):
@@ -410,6 +517,14 @@ def test_overlap_is_found_when_regular_and_error_column_are_disjoint(config):
     assert has_error(validate_config(config), "Columns in both 'regular_features' and 'sensitive_features'")
 
 
+def test_overlap_checks_are_skipped_when_structure_is_invalid(config):
+    config["regular_features"].append("age")     # would overlap with sensitive_features
+    config["extra"] = ["x"]
+    errors = validate_config(config)
+    assert has_error(errors, "Unknown key 'extra'")
+    assert not has_error(errors, "Columns in both")
+
+
 # ----------------- Extra: other consistency checks
 
 def test_target_used_as_feature(config):
@@ -422,6 +537,11 @@ def test_y_hat_used_as_feature(config):
     assert has_error(validate_config(config), "'y_hat' columns also listed as features: ['predicted_class']")
 
 
+def test_target_used_as_categorical_feature(config):
+    config["categorical_features"].append("true_class")
+    assert has_error(validate_config(config), "'y' columns also listed as features: ['true_class']")
+
+
 def test_y_and_y_hat_share_a_column(config):
     config["y_hat"] = ["true_class"]
     assert has_error(validate_config(config), "Columns in both 'y' and 'y_hat': ['true_class']")
@@ -432,23 +552,71 @@ def test_duplicate_experiment_names(config):
     assert has_error(validate_config(config), "Duplicate experiment name: 'REG + SEN + ERR'")
 
 
+def test_each_duplicate_experiment_name_is_reported_once(config):
+    config["experiments"] += [
+        {"name": "a", "feature_set": ["sensitive_features"]},
+        {"name": "a", "feature_set": ["sensitive_features"]},
+        {"name": "b", "feature_set": ["sensitive_features"]},
+        {"name": "b", "feature_set": ["sensitive_features"]},
+        {"name": "b", "feature_set": ["sensitive_features"]},
+    ]
+    assert validate_config(config) == [
+        "Duplicate experiment name: 'a'.",
+        "Duplicate experiment name: 'b'.",
+    ]
+
+
 def test_error_column_in_categorical_is_allowed(config):
     config["categorical_features"].append("error")
     assert validate_config(config) == []
 
 
+# ----------------- Duplicate values are removed (first occurrence wins)
+
+def test_duplicate_values_are_removed_in_order_with_warning(config, caplog):
+    config["sensitive_features"] = ["sex", "race", "age", "sex"]
+    with caplog.at_level(logging.WARNING):
+        errors = validate_config(config)
+    assert errors == []
+    assert config["sensitive_features"] == ["sex", "race", "age"]
+    assert "Removed duplicate values from sensitive_features" in caplog.text
+
+
+def test_no_warning_without_duplicates(config, caplog):
+    with caplog.at_level(logging.WARNING):
+        validate_config(config)
+    assert "Removed duplicate" not in caplog.text
+
+
+def test_duplicate_features_in_experiment_are_removed(config, caplog):
+    config["experiments"][0]["feature_set"] = ["regular_features", "regular_features", "sensitive_features"]
+    with caplog.at_level(logging.WARNING):
+        errors = validate_config(config)
+    assert errors == []
+    assert config["experiments"][0]["feature_set"] == ["regular_features", "sensitive_features"]
+    assert "Removed duplicate features from experiments[0]" in caplog.text
+
+
+def test_read_json_file_returns_deduplicated_values(tmp_path, config):
+    config["sensitive_features"] = ["sex", "race", "age", "sex"]
+    result = read_json_file(write_json(tmp_path, config))
+    assert result["sensitive_features"] == ["sex", "race", "age"]
+
+
 # ----------------- Categorical columns without a feature set
 
-def test_categorical_column_without_feature_set_is_removed(config, capsys):
+def test_categorical_column_without_feature_set_is_removed(config, caplog):
     config["categorical_features"] += ["marital", "marital"]   # also covers duplicates
-    assert validate_config(config) == []
+    with caplog.at_level(logging.WARNING):
+        assert validate_config(config) == []
     assert config["categorical_features"] == ["sex", "race"]
-    assert "marital" in capsys.readouterr().out
+    assert "marital" in caplog.text
 
 
-def test_nothing_is_printed_when_all_categoricals_have_a_feature_set(config, capsys):
-    assert validate_config(config) == []
-    assert "Categorical columns" not in capsys.readouterr().out
+def test_nothing_is_logged_when_all_categoricals_have_a_feature_set(config, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert validate_config(config) == []
+    assert "Categorical columns" not in caplog.text
 
 
 # ----------------- Error reporting through read_json_file
