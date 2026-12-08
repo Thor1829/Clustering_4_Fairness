@@ -1,4 +1,6 @@
 venv
+.vscode
+.pytest_cache
 src/__pycache__
 Data    
 Publications & Drafts Submission
