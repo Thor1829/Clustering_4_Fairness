@@ -20,9 +20,31 @@ from sklearn.metrics import silhouette_score, calinski_harabasz_score
 from kmodes.kprototypes import KPrototypes, euclidean_dissim, matching_dissim
 # KMedoids lives in scikit-learn-extra (no numpy-2 wheels); imported lazily at the
 # two kmedoids call sites so the rest of the package loads fine without it.
-from .scoring import ScoringFn, silhouette_scorer
+from .scoring import EvaluationFn, silhouette_scorer
 @dataclass
 class ClusteringResult:
+    """Represents the results of a clustering evaluation for the entire dataset.
+
+    Attributes
+    ----------
+    labels : np.ndarray
+        An array showing per individual data point the label indicating the cluster they were assigned to.
+    n_clusters : int
+        The number of clusters in the clustering experiment after noise is filtered.
+    n_noise : int
+        The number of data points that have no cluster and are treated as noise.
+    silhouette : float or None
+        Mean silhouette score for the non-noise points. Indicates how well non-noise points are defined to be part of only a single cluster; -1 indicates poor seperation, +1 indicates complete separation.
+    calinski_harabasz : float or None
+        Calinski-Harabasz index, indicates the ratio between the spread of clusters versus the spread within the clusters.
+    feature_matrix : np.ndarray
+        Matrix containing the features that were clustered.
+    mask : np.ndarray or None
+        Mask over the original original dataset to focus only on a specific metric to analyse (e.g., filtering out FN and TN when only looking at FP and TP).
+    distance matrix : np.ndarray or None
+        Matrix containing the distances between all non-noise points used for the silhouette score.
+        The matrix is either calculated using the Gower distance, or the Euclidean distance using KPrototypes' gamma function.
+    """
 
     labels: np.ndarray
     n_clusters: int
@@ -117,7 +139,7 @@ def _find_best_k(
     n_min: int,
     n_max: int,
     algorithm: str,
-    scoring_fn: ScoringFn,
+    scoring_fn: EvaluationFn,
     random_state: int = 42,
     max_iter: int = 300,
     categorical_features: Optional[list] = None,
@@ -214,7 +236,7 @@ def cluster(
     random_state: int = 42,
     standardize: bool = True,
     min_datapoints: Optional[int] = None,
-    scoring_fn: Optional[ScoringFn] = None,
+    scoring_fn: Optional[EvaluationFn] = None,
     ohe_features: Optional[list[int]] = None,
 ) -> ClusteringResult:
     """

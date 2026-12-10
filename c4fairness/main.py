@@ -8,11 +8,11 @@ from scipy.stats import combine_pvalues
 from datetime import datetime
 from c4fairness.clustering import cluster
 from c4fairness.scoring import (
-    make_chi2_error_scorer,
-    make_kruskal_error_scorer,
-    make_categorical_error_scorer,
-    make_chi2_sensitive_scorer,
-    make_composite_scorer,
+    make_chi2_error_evaluation_fn,
+    make_kruskal_error_evaluation_fn,
+    make_categorical_error_evaluation_fn,
+    make_chi2_sensitive_evaluation_fn,
+    make_composite_evaluation_fn,
 )
 from c4fairness.visualization import reduce_dimensions, plot_clusters, plot_cluster_composition
 from c4fairness.experiments import make_recap, separability_check, plot_cluster_recap_heatmap
@@ -340,43 +340,43 @@ def main():
             raise ValueError(
                 "--y_true_col and --y_pred_col required when using --subset"
             )
-    scoring_fn = None
+    evaluation_fn = None
     # Compute subset mask for scorer (same logic as cluster() uses internally)
-    scorer_mask = None
+    focussing_mask = None
     if args.subset and y_true is not None and y_pred is not None:
         if args.subset == "TP":
-            scorer_mask = (y_true == 1) & (y_pred == 1)
+            focussing_mask = (y_true == 1) & (y_pred == 1)
         elif args.subset == "TN":
-            scorer_mask = (y_true == 0) & (y_pred == 0)
+            focussing_mask = (y_true == 0) & (y_pred == 0)
         elif args.subset == "FP":
-            scorer_mask = (y_true == 0) & (y_pred == 1)
+            focussing_mask = (y_true == 0) & (y_pred == 1)
         elif args.subset == "FN":
-            scorer_mask = (y_true == 1) & (y_pred == 0)
+            focussing_mask = (y_true == 1) & (y_pred == 0)
         elif args.subset == "TP_TN":
-            scorer_mask = y_true == y_pred
+            focussing_mask = y_true == y_pred
         elif args.subset == "FP_FN":
-            scorer_mask = y_true != y_pred
+            focussing_mask = y_true != y_pred
 
     if args.scoring == "chi2_error":
         if not args.error_col:
             raise ValueError("--error_col required for chi2_error scoring")
         if args.error_type == "regression":
-            scoring_fn = make_kruskal_error_scorer(
-                df[args.error_col].values, mask=scorer_mask
+            evaluation_fn = make_kruskal_error_evaluation_fn(
+                df[args.error_col].values, mask=focussing_mask
             )
         elif args.error_type == "multiclass":
-            scoring_fn = make_categorical_error_scorer(
-                df[args.error_col].values, mask=scorer_mask
+            evaluation_fn = make_categorical_error_evaluation_fn(
+                df[args.error_col].values, mask=focussing_mask
             )
         else:
-            scoring_fn = make_chi2_error_scorer(
-                df[args.error_col].values, mask=scorer_mask
+            evaluation_fn = make_chi2_error_evaluation_fn(
+                df[args.error_col].values, mask=focussing_mask
             )
     elif args.scoring == "chi2_sensitive":
         if not sensitive_cols:
             raise ValueError("--sensitive_cols required for chi2_sensitive scoring")
-        scoring_fn = make_chi2_sensitive_scorer(
-            df[sensitive_cols[0]].values, mask=scorer_mask
+        evaluation_fn = make_chi2_sensitive_evaluation_fn(
+            df[sensitive_cols[0]].values, mask=focussing_mask
         )
     elif args.scoring == "composite":
         if args.error_col or sensitive_cols:
@@ -384,10 +384,10 @@ def main():
             for pair in args.composite_weights.split(","):
                 name, w = pair.strip().split(":")
                 cw[name.strip()] = float(w.strip())
-            scoring_fn = make_composite_scorer(
+            evaluation_fn = make_composite_evaluation_fn(
                 error_data=df[args.error_col].values if args.error_col else None,
                 sensitive_data=df[sensitive_cols[0]].values if sensitive_cols else None,
-                mask=scorer_mask,
+                mask=focussing_mask,
                 silhouette_weight=cw.get("silhouette", 0.3),
                 error_weight=cw.get("error", 0.5),
                 fairness_weight=cw.get("fairness", 0.2),
@@ -417,7 +417,7 @@ def main():
         max_iter=args.max_iter,
         random_state=args.seed,
         min_datapoints=args.min_datapoints,
-        scoring_fn=scoring_fn,
+        scoring_fn=evaluation_fn,
         standardize=not args.no_standardize,
         ohe_features=ohe_feature_indices,
     )

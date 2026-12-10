@@ -8,10 +8,10 @@ import matplotlib.pyplot as plt
 from sklearn.preprocessing import StandardScaler
 from c4fairness.clustering import gower_distance
 from c4fairness.scoring import (
-    make_chi2_error_scorer,
-    make_kruskal_error_scorer,
-    make_categorical_error_scorer,
-    make_chi2_sensitive_scorer, make_composite_scorer,
+    make_chi2_error_evaluation_fn,
+    make_kruskal_error_evaluation_fn,
+    make_categorical_error_evaluation_fn,
+    make_chi2_sensitive_evaluation_fn, make_composite_evaluation_fn,
 )
 from c4fairness.visualization import reduce_dimensions, plot_clusters, plot_cluster_composition
 from c4fairness.experiments import (
@@ -139,22 +139,22 @@ def run_batch_experiment(df, args, output_dir, metadata=None):#
         if not error_col:
             raise ValueError("--error_col required for chi2_error scoring")
         if args.error_type == 'regression':
-            scoring_fn = make_kruskal_error_scorer(df[error_col].values)
+            scoring_fn = make_kruskal_error_evaluation_fn(df[error_col].values)
         elif args.error_type == 'multiclass':
-            scoring_fn = make_categorical_error_scorer(df[error_col].values)
+            scoring_fn = make_categorical_error_evaluation_fn(df[error_col].values)
         else:
-            scoring_fn = make_chi2_error_scorer(df[error_col].values)
+            scoring_fn = make_chi2_error_evaluation_fn(df[error_col].values)
     elif args.scoring == "chi2_sensitive":
         if not sensitive_cols:
             raise ValueError("--sensitive_cols required for chi2_sensitive scoring")
-        scoring_fn = make_chi2_sensitive_scorer(df[sensitive_cols[0]].values)
+        scoring_fn = make_chi2_sensitive_evaluation_fn(df[sensitive_cols[0]].values)
     elif args.scoring == "composite":
         if error_col or sensitive_cols:
             cw = {}
             for pair in args.composite_weights.split(','):
                 name, w = pair.strip().split(':')
                 cw[name.strip()] = float(w.strip())
-            scoring_fn = make_composite_scorer(
+            scoring_fn = make_composite_evaluation_fn(
                 error_data=df[error_col].values if error_col else None,
                 sensitive_data=df[sensitive_cols[0]].values if sensitive_cols else None,
                 silhouette_weight=cw.get('silhouette', 0.3),

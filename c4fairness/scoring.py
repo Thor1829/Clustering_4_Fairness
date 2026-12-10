@@ -1,7 +1,7 @@
 """
-Scoring functions for fairness-aware k-selection.
+Evaluation functions for fairness-aware k-selection.
 
-Provides pluggable scoring functions that can be used during k-search
+Provides pluggable evaluation functions that can be used during k-search
 to optimize cluster assignments for different objectives:
 - silhouette: standard cluster quality (cohesion + separation)
 - chi2_error: how well clusters separate error types
@@ -14,8 +14,10 @@ from typing import Callable, Optional
 from sklearn.metrics import silhouette_score
 from scipy.stats import chi2_contingency, kruskal
 
-ScoringFn = Callable[[np.ndarray, np.ndarray], float]
-
+EvaluationFn = Callable[[np.ndarray, np.ndarray], float]
+"""Type alias for the internal evaluation functions used for the various metrics.
+The evaluation functions are for silhouette scores, chi2 for errors, Kruskal-Wallis tests, 
+categorical columns, chi2 for sensitive features and composite evaluations."""
 
 def silhouette_scorer(X: np.ndarray, labels: np.ndarray) -> float:
     """Standard silhouette score. Handles raw features and precomputed distance matrices."""
@@ -37,12 +39,12 @@ def silhouette_scorer(X: np.ndarray, labels: np.ndarray) -> float:
     return silhouette_score(X[non_noise], labels[non_noise])
 
 
-def make_chi2_error_scorer(
+def make_chi2_error_evaluation_fn(
     error_data: np.ndarray,
     mask: Optional[np.ndarray] = None,
-) -> ScoringFn:
+) -> EvaluationFn:
     """
-    Factory: returns a scorer that measures how well clusters separate errors.
+    Factory: returns an evaluation function that measures how well clusters separate errors.
 
     Builds a contingency table [error, correct] x clusters and returns
     1 - p_value (higher = better error separation).
@@ -56,7 +58,7 @@ def make_chi2_error_scorer(
     """
     data = error_data[mask] if mask is not None else error_data
 
-    def scorer(X: np.ndarray, labels: np.ndarray) -> float:
+    def evaluation(_X: np.ndarray, labels: np.ndarray) -> float:
         n_clusters = len(set(labels) - {-1})
         if n_clusters < 2:
             return 0.0
@@ -83,18 +85,18 @@ def make_chi2_error_scorer(
         except ValueError:
             return 0.0
 
-    return scorer
+    return evaluation
 
 
-def make_kruskal_error_scorer(
+def make_kruskal_error_evaluation_fn(
     error_data: np.ndarray,
     mask: Optional[np.ndarray] = None,
-) -> ScoringFn:
+) -> EvaluationFn:
     """
-    Factory: returns a scorer that measures how well clusters separate continuous errors.
+    Factory: returns an evaluation function that measures how well clusters separate continuous errors.
 
     Uses Kruskal-Wallis H-test on continuous error values grouped by cluster.
-    Returns 1 - p_value (same interface as chi2 scorer: higher = better separation).
+    Returns 1 - p_value (same interface as chi2 evaluation: higher = better separation).
 
     Parameters
     ----------
@@ -105,7 +107,7 @@ def make_kruskal_error_scorer(
     """
     data = error_data[mask] if mask is not None else error_data
 
-    def scorer(X: np.ndarray, labels: np.ndarray) -> float:
+    def evaluation(_X: np.ndarray, labels: np.ndarray) -> float:
         n_clusters = len(set(labels) - {-1})
         if n_clusters < 2:
             return 0.0
@@ -128,19 +130,19 @@ def make_kruskal_error_scorer(
         except ValueError:
             return 0.0
 
-    return scorer
+    return evaluation
 
 
-def make_categorical_error_scorer(
+def make_categorical_error_evaluation_fn(
     error_data: np.ndarray,
     mask: Optional[np.ndarray] = None,
-) -> ScoringFn:
+) -> EvaluationFn:
     """
-    Factory: returns a scorer for a multi-class (categorical) error column.
+    Factory: returns an evaluation function for a multi-class (categorical) error column.
 
     Builds an (error-category x cluster) contingency table and returns
     1 - chi2_p (higher = better error separation), mirroring the binary
-    `make_chi2_error_scorer` but generalised to 3+ error categories. Works on
+    `make_chi2_error_evaluation_fn` but generalised to 3+ error categories. Works on
     string labels (e.g. 'correct' / 'A→B') as well as 0/1 indicators.
 
     Parameters
@@ -153,7 +155,7 @@ def make_categorical_error_scorer(
     data = np.asarray(error_data)
     data = data[mask] if mask is not None else data
 
-    def scorer(X: np.ndarray, labels: np.ndarray) -> float:
+    def evaluation(_X: np.ndarray, labels: np.ndarray) -> float:
         n_clusters = len(set(labels) - {-1})
         if n_clusters < 2:
             return 0.0
@@ -181,15 +183,15 @@ def make_categorical_error_scorer(
         except ValueError:
             return 0.0
 
-    return scorer
+    return evaluation
 
 
-def make_chi2_sensitive_scorer(
+def make_chi2_sensitive_evaluation_fn(
     sensitive_data: np.ndarray,
     mask: Optional[np.ndarray] = None,
-) -> ScoringFn:
+) -> EvaluationFn:
     """
-    Factory: returns a scorer that measures cluster fairness w.r.t. a sensitive attribute.
+    Factory: returns an evaluation function that measures cluster fairness w.r.t. a sensitive attribute.
 
     Returns p_value directly (higher = clusters do NOT separate by sensitive
     attribute = fairer).
@@ -203,7 +205,7 @@ def make_chi2_sensitive_scorer(
     """
     data = sensitive_data[mask] if mask is not None else sensitive_data
 
-    def scorer(X: np.ndarray, labels: np.ndarray) -> float:
+    def evaluation(_X: np.ndarray, labels: np.ndarray) -> float:
         n_clusters = len(set(labels) - {-1})
         if n_clusters < 2:
             return 0.0
@@ -231,10 +233,10 @@ def make_chi2_sensitive_scorer(
         except ValueError:
             return 0.0
 
-    return scorer
+    return evaluation
 
 
-def make_composite_scorer(
+def make_composite_evaluation_fn(
     error_data: Optional[np.ndarray] = None,
     sensitive_data: Optional[np.ndarray] = None,
     mask: Optional[np.ndarray] = None,
@@ -242,7 +244,7 @@ def make_composite_scorer(
     error_weight: float = 0.5,
     fairness_weight: float = 0.2,
     error_type: str = "binary",
-) -> ScoringFn:
+) -> EvaluationFn:
     """
     Factory: weighted combination of silhouette, error separation, and fairness.
 
@@ -265,8 +267,8 @@ def make_composite_scorer(
     fairness_weight : float
         Relative weight for fairness component (0 to Inf, default 0.2).
     error_type : str
-        'binary' for chi2-based error scorer, 'regression' for Kruskal-Wallis,
-        'multiclass' for the categorical (r x c chi2) error scorer.
+        'binary' for chi2-based error evaluation, 'regression' for Kruskal-Wallis,
+        'multiclass' for the categorical (r x c chi2) error evaluation.
     """
     if error_data is None:
         error_weight = 0.0
@@ -281,30 +283,30 @@ def make_composite_scorer(
     w_err = error_weight / total
     w_fair = fairness_weight / total
 
-    error_scorer = None
+    error_evaluation_fn = None
     if error_data is not None:
         if error_type == "regression":
-            error_scorer = make_kruskal_error_scorer(error_data, mask)
+            error_evaluation_fn = make_kruskal_error_evaluation_fn(error_data, mask)
         elif error_type == "multiclass":
-            error_scorer = make_categorical_error_scorer(error_data, mask)
+            error_evaluation_fn = make_categorical_error_evaluation_fn(error_data, mask)
         else:
-            error_scorer = make_chi2_error_scorer(error_data, mask)
+            error_evaluation_fn = make_chi2_error_evaluation_fn(error_data, mask)
 
-    sensitive_scorer = None
+    sensitive_evaluation_fn = None
     if sensitive_data is not None:
-        sensitive_scorer = make_chi2_sensitive_scorer(sensitive_data, mask)
+        sensitive_evaluation_fn = make_chi2_sensitive_evaluation_fn(sensitive_data, mask)
 
-    def scorer(X: np.ndarray, labels: np.ndarray) -> float:
+    def evaluation(X: np.ndarray, labels: np.ndarray) -> float:
         # Silhouette: range [-1, 1] -> normalize to [0, 1]
         sil = silhouette_scorer(X, labels)
-        score = w_sil * ((sil + 1.0) / 2.0)
+        evaluation_score = w_sil * ((sil + 1.0) / 2.0)
 
-        if error_scorer is not None:
-            score += w_err * error_scorer(X, labels)
+        if error_evaluation_fn is not None:
+            evaluation_score += w_err * error_evaluation_fn(X, labels)
 
-        if sensitive_scorer is not None:
-            score += w_fair * sensitive_scorer(X, labels)
+        if sensitive_evaluation_fn is not None:
+            evaluation_score += w_fair * sensitive_evaluation_fn(X, labels)
 
-        return score
+        return evaluation_score
 
-    return scorer
+    return evaluation

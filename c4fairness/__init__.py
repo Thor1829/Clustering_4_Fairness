@@ -2,12 +2,12 @@
 
 from .clustering import cluster, ClusteringResult, gower_distance
 from .scoring import (
-    ScoringFn,
+    EvaluationFn,
     silhouette_scorer,
-    make_chi2_error_scorer,
-    make_kruskal_error_scorer,
-    make_chi2_sensitive_scorer,
-    make_composite_scorer,
+    make_chi2_error_evaluation_fn,
+    make_kruskal_error_evaluation_fn,
+    make_chi2_sensitive_evaluation_fn,
+    make_composite_evaluation_fn,
 )
 from .visualization import (
     plot_clusters,
@@ -39,12 +39,12 @@ __all__ = [
     "cluster",
     "ClusteringResult",
     "gower_distance",
-    "ScoringFn",
+    "EvaluationFn",
     "silhouette_scorer",
-    "make_chi2_error_scorer",
-    "make_kruskal_error_scorer",
-    "make_chi2_sensitive_scorer",
-    "make_composite_scorer",
+    "make_chi2_error_evaluation_fn",
+    "make_kruskal_error_evaluation_fn",
+    "make_chi2_sensitive_evaluation_fn",
+    "make_composite_evaluation_fn",
     "plot_clusters",
     "plot_cluster_composition",
     "reduce_dimensions",
